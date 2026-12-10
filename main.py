@@ -18,7 +18,9 @@ from its high, and then recovers +20% off the retrace low, buy 0.1 SOL. Exit on
 a -15% stop, a trailing stop (arms at +50%, exit on a 40% fall from the peak),
 a 1500-slot time limit, the creator selling while held, or 1500 slots of no
 trades. At most 2 entries per coin. A pacing probe keeps the run above the
-20-distinct-coins guardrail if selective entries run short.
+20-distinct-coins guardrail if selective entries run short — each probe buys a
+coin never traded before, capped at 15 total, so probes can never become the
+strategy (the first v3 run re-probed one mint 4,506 times and bled -1.1 SOL).
 
 Deterministic by construction: no clock, no environment, no unseeded random;
 iteration only over insertion-ordered dicts. Stdlib only.
@@ -92,6 +94,8 @@ class Held:
 coins = {}   # mint -> Coin, first-seen order
 held = {}    # mint -> Held
 probes = {}  # mint -> bool (False buying, True selling)
+probes_opened = 0
+MAX_PROBES = 15  # hard cap: probes are guardrail insurance, never the strategy
 my_fills = 0
 my_coins = set()
 first_time = None
@@ -108,7 +112,7 @@ def sell_value(tokens, vq, vt, tx):
 
 
 def on_batch(state, batch):
-    global my_fills, first_time, last_time
+    global my_fills, first_time, last_time, probes_opened
     now = batch["slot"]
     tx = state.tx_fee_lamports()
 
@@ -272,17 +276,26 @@ def on_batch(state, batch):
         c.low = 0  # leg consumed; a new high must form for another entry
 
     # --- guardrail pacing: open a probe when coins/fills lag the pace ---
+    # Each probe MUST buy a coin we have never traded: re-probing the same most
+    # liquid curve thousands of times is pure fee bleed (v3 dev: one mint took
+    # 4,506 fills and -1.1 SOL). Probes are capped and stop once we are on pace.
     if (len(probes) == 0 and slots_left > 0 and first_time is not None
-            and last_time is not None):
+            and last_time is not None and probes_opened < MAX_PROBES):
         pace = min(1.0, (last_time - first_time) / PACE_SECONDS)
         need_coins = len(my_coins) < int(TARGET_COINS * pace)
         need_fills = my_fills < int(240 * pace)
         if need_coins or need_fills:
+            # most liquid RECENTLY TRADED curve we have never traded
+            traded_now = {e["mint"] for e in batch["events"]
+                          if e["event"] == "TradeEvent"}
             best_mint = None
             best_rq = 0
-            for mint, curve in state.curves.items():
+            for mint in traded_now:
+                curve = state.curves.get(mint)
+                if curve is None or curve.complete:
+                    continue
                 if (mint in held or mint in probes or mint in pending_by_mint
-                        or mint in state.positions or curve.complete):
+                        or mint in state.positions or mint in my_coins):
                     continue
                 if curve.real_quote_reserves > best_rq:
                     best_rq = curve.real_quote_reserves
@@ -293,6 +306,7 @@ def on_batch(state, batch):
                                    "quote_lamports": PROBE_SOL,
                                    "max_slippage_bps": BUY_SLIPPAGE_BPS})
                     probes[best_mint] = False
+                    probes_opened += 1
     return orders
 
 

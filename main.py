@@ -1,12 +1,14 @@
 """Pump.fun 6h paper sprint bot: wide launch sniper, capped losses, runners trail.
 
-Idea: buy many fresh launches in tiny size (0.1 SOL) right after creation, but only
-ones that pass a rug filter (creator did not buy big, creator has not sold, few
-distinct buyers so it is not a bundled dump, real SOL in a sane band, no big single
-sell yet). Every position exits on a fast take-profit (+15%), a capped stop (-12%),
-a trailing stop once it is up 20% (give back 25% from the peak), a 600-slot time
-limit, or the creator selling while we hold. Positions are small and numerous, so
-the result comes from the average trade, not from one lucky coin: the median across
+Idea: buy fresh launches in tiny size (0.1 SOL) right after creation, but only
+ones that pass a rug filter AND already show a pump: price up at least 10% since
+creation, positive net flow over the last 10 slots, at least 2 distinct buyers,
+creator did not buy big, creator has not sold, real SOL in a sane band, no big
+single sell yet. No fixed take-profit: v1's +15% TP capped the fat tail while the
+-12% stop took full losses. Winners run under a trailing stop (arms at +30%, exit
+on a 30% fall from the peak); losers are capped at -15%, a 3000-slot time limit,
+or the creator selling while we hold. Positions are small and numerous, so the
+result comes from the average trade, not from one lucky coin: the median across
 resampled windows is the number that matters.
 
 Deterministic by construction: no clock, no environment, no unseeded random;
@@ -25,23 +27,27 @@ BPS = 10_000
 CURVE_FEE_BPS = 125  # protocol 95 + creator 30
 
 # --- entry filter ---
-MAX_AGE = 3            # slots after CreateEvent in which a first buy may be decided
-MIN_REAL_SOL = 300_000_000      # 0.3 SOL real reserve at decision
-MAX_REAL_SOL = 30_000_000_000   # 30 SOL
+MAX_AGE = 10           # slots after CreateEvent in which a first buy may be decided
+MIN_REAL_SOL = 500_000_000      # 0.5 SOL real reserve at decision
+MAX_REAL_SOL = 50_000_000_000   # 50 SOL
 MAX_DEV_BUY = 2_500_000_000     # creator's own buy in the create slot, at most 2.5 SOL
-MAX_BUYERS = 3                 # distinct non-creator buyers before entry, at most
+MIN_BUYERS = 2                 # distinct non-creator buyers before entry, at least
+MAX_BUYERS = 5                 # distinct non-creator buyers before entry, at most
 MAX_SINGLE_SELL = 1_000_000_000  # any single non-creator sell, at most 1 SOL
-MAX_RUNUP_BPS = 30_000         # price now over create price, at most 3x
+MIN_RUNUP_BPS = 11_000         # price now over create price, at least +10% (must be pumping)
+MAX_RUNUP_BPS = 50_000         # price now over create price, at most 5x (not already gone)
+FLOW_WINDOW = 10               # slots over which net flow must be positive
 STAKE = 100_000_000            # 0.1 SOL per coin
 MIN_BUY = 5_000_000            # 0.005 SOL smallest buy
 BUY_SLIPPAGE_BPS = 2000
 
-# --- exits ---
-TP_BPS = 1500        # sell all at +15% over basis
-SL_BPS = 1200        # sell all at -12% under basis
-TRAIL_ARM_BPS = 2000  # trailing stop arms once up 20%
-TRAIL_BPS = 2500      # exit on a 25% fall from the best value
-MAX_HOLD = 600        # slots held, then exit
+# --- exits: NO fixed take-profit (v1's +15% TP capped the fat tail while the
+# -12% stop took full losses). Winners run under a trailing stop instead. ---
+TP_BPS = 1_000_000    # effectively off
+SL_BPS = 1500        # sell all at -15% under basis
+TRAIL_ARM_BPS = 3000  # trailing stop arms once up 30%
+TRAIL_BPS = 3000      # exit on a 30% fall from the best value
+MAX_HOLD = 3000       # slots held, then exit
 STALE_SLOTS = 1500    # no trade on the coin for this long, then exit
 
 # --- guardrail pacing (insurance so the run clears 20 distinct coins) ---
@@ -54,7 +60,7 @@ class Coin:
     __slots__ = (
         "mint", "create_slot", "creator", "vq0", "vt0", "dev_buy", "dev_sold",
         "trades", "buyers", "bought", "sold_by_others", "max_single_sell",
-        "last_trade_slot", "done", "complete",
+        "last_trade_slot", "done", "complete", "recent",
     )
 
     def __init__(self, mint, create_slot, creator, vq0, vt0):
@@ -73,6 +79,7 @@ class Coin:
         self.last_trade_slot = create_slot
         self.done = False
         self.complete = False
+        self.recent = []  # (slot, is_buy, sol) of recent trades, pruned to FLOW_WINDOW
 
 
 class Held:
@@ -125,6 +132,7 @@ def on_batch(state, batch):
             sol = int(e["sol_amount"])
             c.trades += 1
             c.last_trade_slot = e["slot"]
+            c.recent.append((e["slot"], e["is_buy"], sol))
             is_dev = e["user"] == c.creator
             if e["is_buy"]:
                 c.bought += sol
@@ -256,19 +264,33 @@ def on_batch(state, batch):
         if c.dev_buy > MAX_DEV_BUY or c.dev_sold:
             c.done = True
             continue
-        if len(c.buyers) > MAX_BUYERS:
-            c.done = True
+        if len(c.buyers) < MIN_BUYERS or len(c.buyers) > MAX_BUYERS:
+            if age >= MAX_AGE:
+                c.done = True
             continue
         if c.max_single_sell >= MAX_SINGLE_SELL:
             c.done = True
             continue
-        # run-up vs create price, at most 3x
+        # run-up vs create price: must already be pumping at least +10%, at most 5x
         if c.vt0 > 0 and c.vq0 > 0:
             runup = (curve.virtual_quote_reserves * c.vt0 * BPS) // (
                 curve.virtual_token_reserves * c.vq0)
             if runup > MAX_RUNUP_BPS:
                 c.done = True
                 continue
+            if runup < MIN_RUNUP_BPS:
+                if age >= MAX_AGE:
+                    c.done = True
+                continue
+        # net flow over the last FLOW_WINDOW slots must be positive
+        net_flow = 0
+        for (s, is_buy, amt) in c.recent:
+            if s > now - FLOW_WINDOW:
+                net_flow += amt if is_buy else -amt
+        if net_flow <= 0:
+            if age >= MAX_AGE:
+                c.done = True
+            continue
         amount = min(STAKE, state.max_buy_lamports(c.mint))
         if amount < MIN_BUY:
             continue

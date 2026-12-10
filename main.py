@@ -136,8 +136,10 @@ def on_batch(state, batch):
             if c.low == 0:
                 if price > c.high:
                     c.high = price
-                elif (c.high >= c.p0 * MIN_HIGH_BPS // BPS
-                        and price <= c.high * (BPS - RETRACE_BPS) // BPS):
+                # NB: plain float division here. `//` on prices ~1e-05 floors to
+                # 0.0 and the retrace can never trigger (v3.1 traded zero legs).
+                elif (c.high >= c.p0 * MIN_HIGH_BPS / BPS
+                        and price <= c.high * (BPS - RETRACE_BPS) / BPS):
                     c.low = price
                     c.low_slot = e["slot"]
             else:
